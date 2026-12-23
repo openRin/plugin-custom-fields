@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "custom-fields",
+  "kind": "plugin",
+  "name": "Entry Custom Fields",
+  "version": "1.0.0",
+  "author": "openRin",
+  "description": "Structured global schema and optional ad-hoc key-value custom fields for articles, synced atomically via entry pluginMeta hooks",
+  "i18n": {
+    "en": {
+      "name": "Entry Custom Fields",
+      "description": "Structured global schema and optional ad-hoc key-value custom fields for articles, synced atomically via entry pluginMeta hooks"
+    },
+    "zh-CN": {
+      "name": "文章自定义字段",
+      "description": "为文章提供全局结构化字段 Schema 与可选的临时键值对，支持原子保存、公开可见性控制与文章页卡片展示"
+    },
+    "zh-TW": {
+      "name": "文章自訂欄位",
+      "description": "為文章提供全域結構化欄位 Schema 與可選的臨時鍵值對，支援原子儲存、公開可見性控制與文章頁卡片展示"
+    },
+    "ja": {
+      "name": "記事カスタムフィールド",
+      "description": "記事にグローバルなスキーマ定義と任意のキー・バリュー項目を追加し、アトミック保存・公開制御・記事カード表示に対応します"
+    }
+  },
+  "defaultEnabled": true,
+  "server": "./src/server.ts",
+  "ssr": "./src/ssr.tsx",
+  "admin": "./src/admin.ts",
+  "styles": "./src/styles.less",
+  "migrations": "./src/migrations.ts",
+  "serverCapabilities": {
+    "routes": ["/v1/admin/custom-fields"],
+    "services": ["db", "router"],
+    "events": [
+      "entry:write-batch",
+      "entry:hydrate-batch-plan",
+      "public:entry-contributors",
+      "public:entries-contributors"
+    ]
+  }
+}

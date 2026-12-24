@@ -239,7 +239,7 @@ describe("plugin-custom-fields", () => {
       pubKey: "v2",
     });
 
-    // 4. Public entries list contributor
+    // 4. Public entries list contributor (entryIds fallback)
     const listContrib = createPublicEntriesCustomFieldsContributor();
     const lStmts = listContrib.buildStatements(d1 as never, { entryIds: [1, 2] });
     const lRes = await d1.batch(lStmts as never);
@@ -329,5 +329,119 @@ describe("plugin-custom-fields", () => {
         site: { locale: "zh-CN" },
       }),
     ).toBeNull();
+  });
+
+  test("public entries contributor hydrates via pageSubQuery + pageBindArgs and entryIds fallback", async () => {
+    const { sqlite, d1 } = setupDb();
+    await ensureCustomFieldsTables(d1 as never);
+    sqlite
+      .prepare("INSERT INTO site_settings (key, value_json, is_public) VALUES (?, ?, 0)")
+      .run(CUSTOM_FIELDS_SETTING_KEY, JSON.stringify(SAMPLE_CONFIG));
+    sqlite
+      .prepare("INSERT INTO entries (id, slug) VALUES (1, 'post-1'), (2, 'post-2'), (3, 'post-3')")
+      .run();
+    sqlite
+      .prepare(
+        "INSERT INTO entry_custom_fields (entry_id, values_json, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(
+        1,
+        JSON.stringify({
+          values: {
+            sourceUrl: "https://example.com/one",
+            rating: 4,
+            internalNote: "secret-one",
+            apiOnly: false,
+          },
+          adHoc: [
+            { key: "license", label: "License", value: "MIT", public: true },
+            { key: "hiddenAdHoc", label: "Hidden", value: "nope", public: false },
+          ],
+        }),
+        "2026-12-24T00:00:00.000Z",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO entry_custom_fields (entry_id, values_json, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(
+        2,
+        JSON.stringify({
+          values: { internalNote: "only-private" },
+          adHoc: [{ key: "privAdHoc", label: "Priv", value: "hidden", public: false }],
+        }),
+        "2026-12-24T00:00:00.000Z",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO entry_custom_fields (entry_id, values_json, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(
+        3,
+        JSON.stringify({
+          values: { rating: 1 },
+          adHoc: [],
+        }),
+        "2026-12-24T00:00:00.000Z",
+      );
+
+    const contributor = createPublicEntriesCustomFieldsContributor();
+
+    // 1. RTT1 pageSubQuery + pageBindArgs path (stmtCount === 2)
+    const pageStmts = contributor.buildStatements(d1 as never, {
+      pageSubQuery: "SELECT id FROM entries WHERE slug != ? ORDER BY id ASC LIMIT ?",
+      pageBindArgs: ["post-3", 2],
+    });
+    expect(pageStmts.length).toBe(2);
+    const pageResults = await d1.batch(pageStmts as never);
+    const pageState: { pluginMetaByEntry?: Map<number, Record<string, unknown>> } = {};
+    const consumedPage = contributor.parseResults(
+      pageResults as never,
+      0,
+      pageState,
+      undefined,
+      pageStmts.length,
+    );
+    expect(consumedPage).toBe(2);
+    expect(pageState.pluginMetaByEntry?.get(1)?.[CUSTOM_FIELDS_PLUGIN_ID]).toEqual({
+      sourceUrl: "https://example.com/one",
+      rating: 4,
+      apiOnly: false,
+      license: "MIT",
+    });
+    expect(pageState.pluginMetaByEntry?.get(2)).toBeUndefined();
+    expect(pageState.pluginMetaByEntry?.get(3)).toBeUndefined();
+
+    // 2. Empty / missing entryIds returns [] and parseResults(stmtCount=0) is a no-op
+    expect(contributor.buildStatements(d1 as never, {})).toEqual([]);
+    expect(contributor.buildStatements(d1 as never, { entryIds: [] })).toEqual([]);
+    const emptyState: { pluginMetaByEntry?: Map<number, Record<string, unknown>> } = {};
+    expect(contributor.parseResults([], 0, emptyState, undefined, 0)).toBe(0);
+    expect(emptyState.pluginMetaByEntry).toBeUndefined();
+
+    // 3. entryIds fallback deduplicates and chunks at 80 IDs per statement
+    const manyIds = [...Array.from({ length: 85 }, (_, idx) => idx + 1), 1, 3];
+    const fallbackStmts = contributor.buildStatements(d1 as never, { entryIds: manyIds });
+    expect(fallbackStmts.length).toBe(3); // 1 site_settings + 2 entry_custom_fields chunks (80 + 5)
+    const fallbackResults = await d1.batch(fallbackStmts as never);
+    const fallbackState: { pluginMetaByEntry?: Map<number, Record<string, unknown>> } = {};
+    const consumedFallback = contributor.parseResults(
+      fallbackResults as never,
+      0,
+      fallbackState,
+      undefined,
+      fallbackStmts.length,
+    );
+    expect(consumedFallback).toBe(3);
+    expect(fallbackState.pluginMetaByEntry?.get(1)?.[CUSTOM_FIELDS_PLUGIN_ID]).toEqual({
+      sourceUrl: "https://example.com/one",
+      rating: 4,
+      apiOnly: false,
+      license: "MIT",
+    });
+    expect(fallbackState.pluginMetaByEntry?.get(2)).toBeUndefined();
+    expect(fallbackState.pluginMetaByEntry?.get(3)?.[CUSTOM_FIELDS_PLUGIN_ID]).toEqual({
+      rating: 1,
+    });
   });
 });

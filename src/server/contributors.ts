@@ -12,6 +12,8 @@ interface ContributorCtx {
   entryIds?: readonly number[];
   subQuery?: string;
   bindArgs?: readonly (string | number)[];
+  pageSubQuery?: string;
+  pageBindArgs?: readonly (string | number)[];
 }
 
 interface ContributorState {
@@ -72,13 +74,25 @@ export function createPublicEntryCustomFieldsContributor(): CustomFieldsFastCont
 export function createPublicEntriesCustomFieldsContributor(): CustomFieldsFastContributor {
   return {
     buildStatements(session, ctx) {
-      const ids = ctx.entryIds ? [...new Set(ctx.entryIds)] : [];
-      if (ids.length === 0) return [];
-      const stmts: RinD1PreparedStatement[] = [
+      const configStmt = () =>
         session
           .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
-          .bind(CUSTOM_FIELDS_SETTING_KEY),
-      ];
+          .bind(CUSTOM_FIELDS_SETTING_KEY);
+
+      if (ctx.pageSubQuery && ctx.pageBindArgs) {
+        return [
+          configStmt(),
+          session
+            .prepare(
+              `SELECT entry_id, values_json FROM entry_custom_fields WHERE entry_id IN (${ctx.pageSubQuery})`,
+            )
+            .bind(...ctx.pageBindArgs),
+        ];
+      }
+
+      const ids = ctx.entryIds ? [...new Set(ctx.entryIds)] : [];
+      if (ids.length === 0) return [];
+      const stmts: RinD1PreparedStatement[] = [configStmt()];
       for (const chunk of chunkArray(ids, 80)) {
         const placeholders = chunk.map(() => "?").join(", ");
         stmts.push(

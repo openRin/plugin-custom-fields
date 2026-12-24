@@ -26,13 +26,14 @@ import {
 import { customFieldsApi } from "./api.ts";
 
 const { t } = useAdminI18n();
-const tk = (key: string) => t(`customFields.${key}` as never);
 
 const loading = ref(true);
+const loadError = ref(false);
 const saving = ref(false);
 const displayPosition = ref<CustomFieldPlacement>("entry:before-content");
 const allowAdHoc = ref(true);
 const fields = ref<CustomFieldDefinition[]>([]);
+const savedSnapshot = ref("");
 
 const dialogOpen = ref(false);
 const editingIndex = ref<number | null>(null);
@@ -50,25 +51,57 @@ const draftLabelEn = ref("");
 const draftLabelJa = ref("");
 const draftError = ref("");
 
+function snapshotConfig(): string {
+  return JSON.stringify({
+    displayPosition: displayPosition.value,
+    allowAdHoc: allowAdHoc.value,
+    fields: fields.value,
+  });
+}
+
+const isDirty = computed(
+  () => !loading.value && !loadError.value && snapshotConfig() !== savedSnapshot.value,
+);
+
 const placementOptions = computed<RinSelectOption[]>(() => [
-  { value: "entry:before-content", label: tk("positionBeforeContent") },
-  { value: "entry:after-prose", label: tk("positionAfterProse") },
-  { value: "none", label: tk("positionNone") },
+  { value: "entry:before-content", label: t("customFields.positionBeforeContent") },
+  { value: "entry:after-prose", label: t("customFields.positionAfterProse") },
+  { value: "none", label: t("customFields.positionNone") },
 ]);
+
+const FIELD_TYPE_LABEL_KEYS: Record<
+  CustomFieldType,
+  | "customFields.typeText"
+  | "customFields.typeTextarea"
+  | "customFields.typeNumber"
+  | "customFields.typeBoolean"
+  | "customFields.typeDate"
+  | "customFields.typeUrl"
+  | "customFields.typeSelect"
+> = {
+  text: "customFields.typeText",
+  textarea: "customFields.typeTextarea",
+  number: "customFields.typeNumber",
+  boolean: "customFields.typeBoolean",
+  date: "customFields.typeDate",
+  url: "customFields.typeUrl",
+  select: "customFields.typeSelect",
+};
+
+function typeLabel(ft: CustomFieldType): string {
+  return t(FIELD_TYPE_LABEL_KEYS[ft]);
+}
 
 const typeOptions = computed<RinSelectOption[]>(() =>
   CUSTOM_FIELD_TYPES.map((ft) => ({
     value: ft,
-    label: tk(`type${ft.charAt(0).toUpperCase()}${ft.slice(1)}`),
+    label: typeLabel(ft),
   })),
 );
 
-function typeLabel(ft: CustomFieldType): string {
-  return tk(`type${ft.charAt(0).toUpperCase()}${ft.slice(1)}`);
-}
-
 async function load() {
   loading.value = true;
+  loadError.value = false;
   try {
     const cfg = await customFieldsApi.getConfig();
     displayPosition.value = cfg.displayPosition;
@@ -78,8 +111,10 @@ async function load() {
       ...(f.options ? { options: [...f.options] } : {}),
       ...(f.i18nLabels ? { i18nLabels: { ...f.i18nLabels } } : {}),
     }));
+    savedSnapshot.value = snapshotConfig();
   } catch (err) {
-    toastApiError(err, tk("loadFailed"));
+    loadError.value = true;
+    toastApiError(err, t("customFields.loadFailed"));
   } finally {
     loading.value = false;
   }
@@ -130,12 +165,12 @@ function openEdit(idx: number) {
 function applyDraft() {
   const key = draftKey.value.trim();
   if (!isValidFieldKey(key)) {
-    draftError.value = tk("keyInvalid");
+    draftError.value = t("customFields.keyInvalid");
     return;
   }
   const dupIdx = fields.value.findIndex((f, i) => f.key === key && i !== editingIndex.value);
   if (dupIdx !== -1) {
-    draftError.value = tk("keyDuplicate");
+    draftError.value = t("customFields.keyDuplicate");
     return;
   }
   const i18nLabels: Record<string, string> = {};
@@ -193,6 +228,7 @@ function removeField(idx: number) {
 }
 
 async function handleSave() {
+  if (loadError.value || !isDirty.value) return;
   saving.value = true;
   try {
     const saved = await customFieldsApi.saveConfig({
@@ -203,9 +239,10 @@ async function handleSave() {
     displayPosition.value = saved.displayPosition;
     allowAdHoc.value = saved.allowAdHoc;
     fields.value = saved.fields;
-    toast.success(tk("savedNotice"));
+    savedSnapshot.value = snapshotConfig();
+    toast.success(t("customFields.savedNotice"));
   } catch (err) {
-    toastApiError(err, tk("saveFailed"));
+    toastApiError(err, t("customFields.saveFailed"));
   } finally {
     saving.value = false;
   }
@@ -213,25 +250,40 @@ async function handleSave() {
 </script>
 
 <template>
-  <AdminSectionCard :title="tk('title')" :description="tk('description')" :gap="4">
+  <AdminSectionCard
+    :title="t('customFields.title')"
+    :description="t('customFields.description')"
+    :gap="4"
+  >
     <template #icon>
       <SlidersHorizontal :size="16" />
     </template>
 
     <RinColumn :gap="4">
+      <p
+        v-if="loadError"
+        class="rin-text"
+        data-size="xs"
+        style="color: var(--rin-danger); margin: 0;"
+      >
+        {{ t("customFields.loadFailed") }}
+      </p>
+
       <RinGrid :cols="2" :gap="4">
         <RinSelect
           id="cf-display-position"
           :model-value="displayPosition"
-          :label="tk('displayPositionLabel')"
+          :label="t('customFields.displayPositionLabel')"
           :options="placementOptions"
+          :disabled="loading || loadError"
           @update:model-value="displayPosition = $event as CustomFieldPlacement"
         />
         <RinRow align="end" style="padding-bottom: 0.375rem;">
           <RinCheckbox
             id="cf-allow-adhoc"
             v-model="allowAdHoc"
-            :label="tk('allowAdHocLabel')"
+            :disabled="loading || loadError"
+            :label="t('customFields.allowAdHocLabel')"
           />
         </RinRow>
       </RinGrid>
@@ -239,19 +291,19 @@ async function handleSave() {
       <RinColumn :gap="2">
         <RinRow align="center" justify="between" wrap :gap="2">
           <span class="rin-text" data-size="sm" data-weight="semibold">
-            {{ tk("schemaTitle") }}
+            {{ t("customFields.schemaTitle") }}
           </span>
-          <RinButton size="sm" variant="secondary" @click="openCreate">
+          <RinButton size="sm" variant="secondary" :disabled="loading || loadError" @click="openCreate">
             <Plus :size="14" />
-            <span>{{ tk("addField") }}</span>
+            <span>{{ t("customFields.addField") }}</span>
           </RinButton>
         </RinRow>
 
-        <p v-if="!loading && fields.length === 0" class="rin-text" data-size="xs" data-tone="muted">
-          {{ tk("emptySchema") }}
+        <p v-if="!loading && !loadError && fields.length === 0" class="rin-text" data-size="xs" data-tone="muted">
+          {{ t("customFields.emptySchema") }}
         </p>
 
-        <div v-else class="cf-schema-list">
+        <div v-else-if="fields.length > 0" class="cf-schema-list">
           <div v-for="(field, idx) in fields" :key="field.key" class="cf-schema-row">
             <RinColumn :gap="0" style="min-width: 0; flex: 1 1 12rem;">
               <RinRow :gap="2" align="center" wrap>
@@ -260,8 +312,8 @@ async function handleSave() {
                 </span>
                 <span class="rin-text cf-meta-inline" data-size="xs" data-tone="muted">
                   {{ field.key }} · {{ typeLabel(field.type) }}
-                  <template v-if="!field.public"> · {{ tk("privateTag") }}</template>
-                  <template v-else-if="!field.showInCard"> · {{ tk("hiddenCardTag") }}</template>
+                  <template v-if="!field.public"> · {{ t("customFields.privateTag") }}</template>
+                  <template v-else-if="!field.showInCard"> · {{ t("customFields.hiddenCardTag") }}</template>
                 </span>
               </RinRow>
             </RinColumn>
@@ -270,7 +322,7 @@ async function handleSave() {
                 size="sm"
                 variant="ghost"
                 :disabled="idx === 0"
-                :aria-label="tk('moveUp')"
+                :aria-label="t('customFields.moveUp')"
                 @click="moveField(idx, -1)"
               >
                 <ArrowUp :size="14" />
@@ -279,15 +331,25 @@ async function handleSave() {
                 size="sm"
                 variant="ghost"
                 :disabled="idx === fields.length - 1"
-                :aria-label="tk('moveDown')"
+                :aria-label="t('customFields.moveDown')"
                 @click="moveField(idx, 1)"
               >
                 <ArrowDown :size="14" />
               </RinButton>
-              <RinButton size="sm" variant="ghost" :aria-label="tk('editField')" @click="openEdit(idx)">
+              <RinButton
+                size="sm"
+                variant="ghost"
+                :aria-label="t('customFields.editField')"
+                @click="openEdit(idx)"
+              >
                 <Pencil :size="14" />
               </RinButton>
-              <RinButton size="sm" variant="ghost" :aria-label="tk('deleteField')" @click="removeField(idx)">
+              <RinButton
+                size="sm"
+                variant="ghost"
+                :aria-label="t('customFields.deleteField')"
+                @click="removeField(idx)"
+              >
                 <Trash2 :size="14" />
               </RinButton>
             </RinRow>
@@ -296,9 +358,9 @@ async function handleSave() {
       </RinColumn>
 
       <RinRow justify="end">
-        <RinButton size="sm" :disabled="saving || loading" @click="handleSave">
+        <RinButton size="sm" :disabled="saving || loading || loadError || !isDirty" @click="handleSave">
           <Save :size="14" />
-          <span>{{ tk("saveSettings") }}</span>
+          <span>{{ t("customFields.saveSettings") }}</span>
         </RinButton>
       </RinRow>
     </RinColumn>
@@ -306,7 +368,7 @@ async function handleSave() {
 
   <RinDialog
     v-model:open="dialogOpen"
-    :title="editingIndex === null ? tk('addField') : tk('editField')"
+    :title="editingIndex === null ? t('customFields.addField') : t('customFields.editField')"
     size="md"
   >
     <RinColumn :gap="3">
@@ -314,13 +376,13 @@ async function handleSave() {
         <RinInput
           id="cf-field-key"
           v-model="draftKey"
-          :label="tk('keyLabel')"
-          :placeholder="tk('keyPlaceholder')"
+          :label="t('customFields.keyLabel')"
+          :placeholder="t('customFields.keyPlaceholder')"
         />
         <RinSelect
           id="cf-field-type"
           :model-value="draftType"
-          :label="tk('typeLabel')"
+          :label="t('customFields.typeLabel')"
           :options="typeOptions"
           @update:model-value="draftType = $event as CustomFieldType"
         />
@@ -329,8 +391,8 @@ async function handleSave() {
       <RinInput
         id="cf-field-label"
         v-model="draftLabel"
-        :label="tk('labelLabel')"
-        :placeholder="tk('labelPlaceholder')"
+        :label="t('customFields.labelLabel')"
+        :placeholder="t('customFields.labelPlaceholder')"
       />
 
       <RinTextarea
@@ -338,36 +400,40 @@ async function handleSave() {
         id="cf-field-options"
         v-model="draftOptionsText"
         :rows="3"
-        :label="tk('optionsLabel')"
+        :label="t('customFields.optionsLabel')"
       />
 
       <RinInput
         v-if="draftType !== 'boolean'"
         id="cf-field-default"
         v-model="draftDefaultValue"
-        :label="tk('defaultValueLabel')"
+        :label="t('customFields.defaultValueLabel')"
       />
 
       <RinRow :gap="4" wrap>
-        <RinCheckbox id="cf-field-public" v-model="draftPublic" :label="tk('publicLabel')" />
+        <RinCheckbox
+          id="cf-field-public"
+          v-model="draftPublic"
+          :label="t('customFields.publicLabel')"
+        />
         <RinCheckbox
           id="cf-field-card"
           v-model="draftShowInCard"
           :disabled="!draftPublic"
-          :label="tk('showInCardLabel')"
+          :label="t('customFields.showInCardLabel')"
         />
       </RinRow>
 
       <RinCheckbox
         id="cf-field-i18n-toggle"
         v-model="draftShowI18n"
-        :label="tk('i18nLabelsToggle')"
+        :label="t('customFields.i18nLabelsToggle')"
       />
       <RinGrid v-if="draftShowI18n" :cols="2" :gap="3">
-        <RinInput id="cf-label-zh-cn" v-model="draftLabelZhCN" :label="tk('labelZhCN')" />
-        <RinInput id="cf-label-zh-tw" v-model="draftLabelZhTW" :label="tk('labelZhTW')" />
-        <RinInput id="cf-label-en" v-model="draftLabelEn" :label="tk('labelEn')" />
-        <RinInput id="cf-label-ja" v-model="draftLabelJa" :label="tk('labelJa')" />
+        <RinInput id="cf-label-zh-cn" v-model="draftLabelZhCN" :label="t('customFields.labelZhCN')" />
+        <RinInput id="cf-label-zh-tw" v-model="draftLabelZhTW" :label="t('customFields.labelZhTW')" />
+        <RinInput id="cf-label-en" v-model="draftLabelEn" :label="t('customFields.labelEn')" />
+        <RinInput id="cf-label-ja" v-model="draftLabelJa" :label="t('customFields.labelJa')" />
       </RinGrid>
 
       <p v-if="draftError" class="rin-text" data-size="xs" style="color: var(--rin-danger); margin: 0;">
@@ -376,10 +442,10 @@ async function handleSave() {
 
       <RinRow justify="end" :gap="2">
         <RinButton variant="secondary" size="sm" @click="dialogOpen = false">
-          {{ tk("cancel") }}
+          {{ t("customFields.cancel") }}
         </RinButton>
         <RinButton size="sm" @click="applyDraft">
-          {{ tk("applyField") }}
+          {{ t("customFields.applyField") }}
         </RinButton>
       </RinRow>
     </RinColumn>

@@ -20,6 +20,9 @@ export const customFieldsAdminPlugin = defineAdminPlugin({
         id: "custom-fields-settings",
         component: CustomFieldsSettingsSection,
         order: 35,
+        titleKey: "customFields.title",
+        group: "content",
+        keywords: ["custom fields", "metadata", "schema", "ad-hoc", "自定义字段", "元数据"],
       }),
     );
     ctx.onDispose(

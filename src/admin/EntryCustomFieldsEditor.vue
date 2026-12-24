@@ -33,7 +33,6 @@ const props = defineProps<{
 }>();
 
 const { t } = useAdminI18n();
-const tk = (key: string) => t(`customFields.${key}` as never);
 
 const schema = ref({ ...DEFAULT_CUSTOM_FIELDS_CONFIG, fields: [] as CustomFieldDefinition[] });
 const loading = ref(true);
@@ -142,12 +141,12 @@ onMounted(async () => {
         <RinRow :gap="2" align="center">
           <SlidersHorizontal :size="15" class="cf-editor-icon" />
           <span class="rin-text" data-size="sm" data-weight="semibold">
-            {{ tk("editorSectionTitle") }}
+            {{ t("customFields.editorSectionTitle") }}
           </span>
         </RinRow>
         <RinButton v-if="schema.allowAdHoc" type="button" size="sm" variant="ghost" @click="addAdHoc">
           <Plus :size="14" />
-          <span>{{ tk("editorAddAdHoc") }}</span>
+          <span>{{ t("customFields.editorAddAdHoc") }}</span>
         </RinButton>
       </RinRow>
 
@@ -188,19 +187,19 @@ onMounted(async () => {
       </RinColumn>
 
       <RinColumn v-if="schema.allowAdHoc && rawAdHocRows.length > 0" :gap="2">
-        <span class="rin-text" data-size="xs" data-tone="muted">{{ tk("editorAdHocTitle") }}</span>
+        <span class="rin-text" data-size="xs" data-tone="muted">{{ t("customFields.editorAdHocTitle") }}</span>
         <div v-for="(item, idx) in rawAdHocRows" :key="idx" class="cf-adhoc-row">
           <RinGrid :cols="2" :gap="2" style="flex: 1 1 0%; min-width: 0;">
             <RinInput
               :id="`cf-adhoc-key-${idx}`"
               :model-value="item.key"
-              :placeholder="tk('editorAdHocKey')"
+              :placeholder="t('customFields.editorAdHocKey')"
               @update:model-value="updateAdHoc(idx, { key: String($event ?? '') })"
             />
             <RinInput
               :id="`cf-adhoc-label-${idx}`"
               :model-value="item.label"
-              :placeholder="tk('editorAdHocLabel')"
+              :placeholder="t('customFields.editorAdHocLabel')"
               @update:model-value="updateAdHoc(idx, { label: String($event ?? '') })"
             />
           </RinGrid>
@@ -209,20 +208,20 @@ onMounted(async () => {
               :id="`cf-adhoc-val-${idx}`"
               style="flex: 1 1 12rem;"
               :model-value="item.value"
-              :placeholder="tk('editorAdHocValue')"
+              :placeholder="t('customFields.editorAdHocValue')"
               @update:model-value="updateAdHoc(idx, { value: String($event ?? '') })"
             />
             <RinCheckbox
               :id="`cf-adhoc-pub-${idx}`"
               :model-value="Boolean(item.public)"
-              :label="tk('editorAdHocPublic')"
+              :label="t('customFields.editorAdHocPublic')"
               @update:model-value="updateAdHoc(idx, { public: Boolean($event) })"
             />
             <RinButton
               type="button"
               size="sm"
               variant="ghost"
-              :aria-label="tk('editorRemoveAdHoc')"
+              :aria-label="t('customFields.editorRemoveAdHoc')"
               @click="removeAdHoc(idx)"
             >
               <Trash2 :size="14" />

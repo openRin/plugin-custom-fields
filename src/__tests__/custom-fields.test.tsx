@@ -1,8 +1,11 @@
 /** @jsxImportSource @openrin/jsx */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { Router } from "@openrin/contracts/router";
 import { renderNode } from "@openrin/jsx";
 import { createKernel } from "@openrin/plugin-kernel";
+import { handleAppError } from "@openrin/server/errors";
+import { findTablesForEntityTag, wrapD1ForReadTrace } from "@openrin/server/input-provenance";
 import {
   buildCardCustomFieldItems,
   CUSTOM_FIELDS_EXTRAS_KEY,
@@ -15,12 +18,14 @@ import {
   normalizeEntryCustomFields,
   resolveFieldLabel,
 } from "../lib/types.ts";
-import { ensureCustomFieldsTables } from "../migrations.ts";
+import { ensureCustomFieldsTables, hasCustomFieldsTable } from "../migrations.ts";
 import {
   attachAdminHydratePlan,
   createPublicEntriesCustomFieldsContributor,
   createPublicEntryCustomFieldsContributor,
 } from "../server/contributors.ts";
+import { createCustomFieldsRoutes } from "../server/routes.ts";
+import { writeCustomFieldsConfig } from "../server/storage.ts";
 import customFieldsServerPlugin from "../server.ts";
 import customFieldsSsrPlugin from "../ssr.tsx";
 
@@ -443,5 +448,390 @@ describe("plugin-custom-fields", () => {
     expect(fallbackState.pluginMetaByEntry?.get(3)?.[CUSTOM_FIELDS_PLUGIN_ID]).toEqual({
       rating: 1,
     });
+  });
+
+  test("hasCustomFieldsTable caches positively, coalesces concurrent checks, and guards hydrate-batch-plan with zero DDL", async () => {
+    const { sqlite, d1 } = setupDb();
+    const executedSql: string[] = [];
+    const trackedDb = {
+      prepare(sql: string) {
+        executedSql.push(sql);
+        return d1.prepare(sql);
+      },
+      batch: d1.batch,
+    };
+
+    // Unmigrated DB: returns false and executes no DDL
+    expect(await hasCustomFieldsTable(trackedDb as never)).toBe(false);
+    expect(executedSql.some((s) => /CREATE|INSERT|UPDATE|DELETE/i.test(s))).toBe(false);
+
+    // hydrate-batch-plan skips safely when table does not exist
+    const kernel = createKernel();
+    kernel.provide("db", { raw: trackedDb } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsServerPlugin);
+
+    const hydrateStmts: unknown[] = [];
+    const applyResults: unknown[] = [];
+    await kernel.events.serial(
+      "entry:hydrate-batch-plan" as never,
+      {
+        db: trackedDb,
+        entryIds: [1, 2],
+        statements: hydrateStmts,
+        applyResults,
+      } as never,
+    );
+    expect(hydrateStmts.length).toBe(0);
+    expect(applyResults.length).toBe(0);
+    expect(executedSql.some((s) => /CREATE TABLE/i.test(s))).toBe(false);
+
+    // Create table via sqlite directly so WeakSet is not pre-populated by ensureCustomFieldsTables
+    sqlite.exec(
+      "CREATE TABLE entry_custom_fields (entry_id INTEGER PRIMARY KEY NOT NULL, values_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    );
+    executedSql.length = 0;
+
+    // Concurrent calls coalesce to a single sqlite_master lookup
+    const [r1, r2, r3] = await Promise.all([
+      hasCustomFieldsTable(trackedDb as never),
+      hasCustomFieldsTable(trackedDb as never),
+      hasCustomFieldsTable(trackedDb as never),
+    ]);
+    expect([r1, r2, r3]).toEqual([true, true, true]);
+    expect(executedSql.filter((s) => s.includes("sqlite_master")).length).toBe(1);
+
+    // Subsequent call uses positive WeakSet cache (0 queries)
+    executedSql.length = 0;
+    expect(await hasCustomFieldsTable(trackedDb as never)).toBe(true);
+    expect(executedSql.length).toBe(0);
+
+    // Now hydrate-batch-plan attaches statement with zero DDL
+    const nextStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:hydrate-batch-plan" as never,
+      {
+        db: trackedDb,
+        entryIds: [1, 2],
+        statements: nextStmts,
+        applyResults: [],
+      } as never,
+    );
+    expect(nextStmts.length).toBe(1);
+    expect(executedSql.some((s) => /CREATE|INSERT|UPDATE|DELETE/i.test(s))).toBe(false);
+  });
+
+  test("writeCustomFieldsConfig skips D1 write and cache.epoch bump when unchanged", async () => {
+    const { sqlite, d1 } = setupDb();
+    const writes: string[] = [];
+    const trackedDb = {
+      prepare(sql: string) {
+        if (/INSERT|UPDATE|DELETE/i.test(sql)) writes.push(sql);
+        return d1.prepare(sql);
+      },
+      batch: async (stmts: Array<{ all: () => Promise<{ results: unknown[] }> }>) =>
+        d1.batch(stmts),
+    };
+
+    // Initial write inserts config + bumps epoch
+    await writeCustomFieldsConfig(trackedDb as never, SAMPLE_CONFIG);
+    expect(writes.length).toBeGreaterThan(0);
+
+    const epochBefore = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = 'cache.epoch'")
+      .get() as { value_json: string } | null;
+
+    // Identical write (even with differently ordered field keys) is a no-op
+    writes.length = 0;
+    const reorderedConfig: CustomFieldsConfig = {
+      fields: SAMPLE_CONFIG.fields.map((f) => ({ ...f })),
+      allowAdHoc: SAMPLE_CONFIG.allowAdHoc,
+      displayPosition: SAMPLE_CONFIG.displayPosition,
+    };
+    await writeCustomFieldsConfig(trackedDb as never, reorderedConfig);
+    expect(writes.length).toBe(0);
+
+    const epochAfterNoop = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = 'cache.epoch'")
+      .get() as { value_json: string } | null;
+    expect(epochAfterNoop?.value_json).toBe(epochBefore?.value_json);
+
+    // Changed write persists and bumps epoch
+    writes.length = 0;
+    await writeCustomFieldsConfig(trackedDb as never, {
+      ...SAMPLE_CONFIG,
+      allowAdHoc: false,
+    });
+    expect(writes.length).toBeGreaterThan(0);
+    const epochAfterChange = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = 'cache.epoch'")
+      .get() as { value_json: string } | null;
+    expect(epochAfterChange?.value_json).not.toBe(epochBefore?.value_json);
+  });
+
+  test("entry:write-batch skips unchanged UPDATE and redundant DELETE on existing entries", async () => {
+    const { sqlite, d1 } = setupDb();
+    sqlite
+      .prepare("INSERT INTO site_settings (key, value_json, is_public) VALUES (?, ?, 0)")
+      .run(CUSTOM_FIELDS_SETTING_KEY, JSON.stringify(SAMPLE_CONFIG));
+    sqlite.prepare("INSERT INTO entries (id, slug) VALUES (1, 'post-1'), (2, 'post-2')").run();
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsServerPlugin);
+
+    // Clearing absent row on unmigrated DB emits 0 statements and 0 DDL
+    const unmigratedClear: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: d1,
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: null },
+        nowIso: "2026-12-24T00:00:00.000Z",
+        statements: unmigratedClear,
+      } as never,
+    );
+    expect(unmigratedClear.length).toBe(0);
+    const tableExists = sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_custom_fields'")
+      .get();
+    expect(tableExists).toBeNull();
+
+    // Seed row for entry 1
+    await ensureCustomFieldsTables(d1 as never);
+    const initialValue = {
+      values: { rating: 5 },
+      adHoc: [{ key: "edition", label: "Edition", value: "v1", public: true }],
+    };
+    sqlite
+      .prepare(
+        "INSERT INTO entry_custom_fields (entry_id, values_json, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(1, JSON.stringify(initialValue), "2026-12-24T00:00:00.000Z");
+
+    // Unchanged update skips pushing UPDATE statement
+    const noopUpdate: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: d1,
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: {
+          [CUSTOM_FIELDS_PLUGIN_ID]: {
+            adHoc: [{ public: true, value: "v1", label: "Edition", key: "edition" }],
+            values: { rating: 5 },
+          },
+        },
+        nowIso: "2026-12-24T01:00:00.000Z",
+        statements: noopUpdate,
+      } as never,
+    );
+    expect(noopUpdate.length).toBe(0);
+
+    // Changed update pushes UPDATE statement
+    const changedUpdate: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: d1,
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: {
+          [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 4 }, adHoc: [] },
+        },
+        nowIso: "2026-12-24T02:00:00.000Z",
+        statements: changedUpdate,
+      } as never,
+    );
+    expect(changedUpdate.length).toBe(1);
+
+    // Clearing absent entry 2 skips DELETE
+    const absentDelete: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: d1,
+        entryId: 2,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: null },
+        nowIso: "2026-12-24T02:00:00.000Z",
+        statements: absentDelete,
+      } as never,
+    );
+    expect(absentDelete.length).toBe(0);
+
+    // Clearing present entry 1 pushes DELETE
+    const presentDelete: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: d1,
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: null },
+        nowIso: "2026-12-24T02:00:00.000Z",
+        statements: presentDelete,
+      } as never,
+    );
+    expect(presentDelete.length).toBe(1);
+  });
+
+  test("PUT /config returns 503 with X-Rin-Degraded on D1 read-only or quota errors", async () => {
+    const errorCases = [
+      new Error("D1_ERROR: daily row write limit exceeded"),
+      new Error("SQLITE_READONLY: attempt to write a readonly database"),
+      new Error("database is read-only"),
+    ];
+
+    const mountWithDb = (db: unknown) => {
+      const host = new Router();
+      host.onError((err, c) => handleAppError(err, c as never));
+      host.use("*", async (c, next) => {
+        c.set("user", { id: 1, role: "admin" } as never);
+        c.set("rawDb", db as never);
+        await next();
+      });
+      host.route("/", createCustomFieldsRoutes() as never);
+      return host;
+    };
+
+    for (const err of errorCases) {
+      const failingDb = {
+        prepare: () => ({
+          bind: () => ({
+            first: async () => null,
+            all: async () => {
+              throw err;
+            },
+            run: async () => {
+              throw err;
+            },
+          }),
+        }),
+        batch: async () => {
+          throw err;
+        },
+      };
+      const host = mountWithDb(failingDb);
+      const req = new Request("http://localhost/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "Accept-Language": "en" },
+        body: JSON.stringify(SAMPLE_CONFIG),
+      });
+      const res = await host.fetch(req);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("X-Rin-Degraded")).toBe("d1-write-quota");
+      expect(res.headers.get("X-Rin-Skip-D1-Bookmark")).toBe("1");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const json = (await res.json()) as { error?: { code?: string; messageKey?: string } };
+      expect(json.error?.code).toBe("SERVICE_UNAVAILABLE");
+      expect(json.error?.messageKey).toBe("customFields.writeUnavailable");
+    }
+
+    // Unexpected errors propagate instead of turning into 503 quota degradation
+    const unexpectedErr = new Error("unexpected boom");
+    const brokenDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw unexpectedErr;
+          },
+        }),
+      }),
+      batch: async () => {
+        throw unexpectedErr;
+      },
+    };
+    const host = mountWithDb(brokenDb);
+    const req = new Request("http://localhost/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(SAMPLE_CONFIG),
+    });
+    const unexpectedRes = await host.fetch(req);
+    expect(unexpectedRes.status).toBe(500);
+    expect(unexpectedRes.headers.get("X-Rin-Degraded")).toBeNull();
+  });
+
+  test("server and SSR register entry provenance and SSR traces custom_fields.config fields", async () => {
+    const serverKernel = createKernel();
+    const registeredRules: unknown[] = [];
+    serverKernel.provide("db", { raw: {} } as never);
+    serverKernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    serverKernel.provide("cache", {
+      invalidateIsolate: () => {},
+      registerTableProvenance: (rule: unknown) => {
+        registeredRules.push(rule);
+        return () => {};
+      },
+    } as never);
+    await serverKernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsServerPlugin);
+    expect(registeredRules).toEqual([
+      {
+        table: "entry_custom_fields",
+        entityIdColumns: ["entry_id"],
+        entityTagPrefix: "entry",
+        listTag: "entries:list",
+      },
+    ]);
+
+    let batchContributor:
+      | ((ctx: { db: unknown; params: Record<string, unknown> }) => {
+          statements?: unknown[];
+          parse?: (
+            results: ReadonlyArray<{ results?: unknown[] }>,
+            state: Record<string, unknown>,
+          ) => void;
+        })
+      | undefined;
+    const ssrKernel = createKernel();
+    ssrKernel.provide("ssr", {
+      extendPageBatch: (_kind: string, fn: typeof batchContributor) => {
+        batchContributor = fn;
+        return () => {};
+      },
+      addSlot: () => () => {},
+    } as never);
+    await ssrKernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsSsrPlugin);
+    expect(findTablesForEntityTag("entry:42")).toContain("entry_custom_fields");
+
+    // Field-level trace proxy replaces coarse setting:custom_fields.config tag
+    const { sqlite, d1 } = setupDb();
+    await ensureCustomFieldsTables(d1 as never);
+    sqlite
+      .prepare("INSERT INTO site_settings (key, value_json, is_public) VALUES (?, ?, 0)")
+      .run(
+        CUSTOM_FIELDS_SETTING_KEY,
+        JSON.stringify({ ...SAMPLE_CONFIG, displayPosition: "none" }),
+      );
+    const deps = new Set<string>();
+    const tracedDb = wrapD1ForReadTrace(d1 as never, deps);
+    const contribution = batchContributor!({ db: tracedDb, params: {} });
+    const results = await tracedDb.batch(contribution.statements as never);
+    contribution.parse?.(results as never, {});
+    expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}`)).toBe(false);
+    expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}.displayPosition`)).toBe(true);
+    expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}.fields`)).toBe(false);
   });
 });

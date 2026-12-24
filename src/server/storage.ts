@@ -1,5 +1,5 @@
 import type { RinD1Database } from "@openrin/contracts";
-import { upsertSiteSettingsWithEpochBump } from "@openrin/core";
+import { isStoredJsonUnchanged, upsertSiteSettingsWithEpochBump } from "@openrin/core";
 import {
   CUSTOM_FIELDS_SETTING_KEY,
   type CustomFieldsConfig,
@@ -24,6 +24,13 @@ export async function writeCustomFieldsConfig(
   input: CustomFieldsConfig,
 ): Promise<CustomFieldsConfig> {
   const normalized = normalizeCustomFieldsConfig(input);
+  const existing = await db
+    .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+    .bind(CUSTOM_FIELDS_SETTING_KEY)
+    .first<{ value_json?: string }>();
+  if (isStoredJsonUnchanged(existing?.value_json, normalized)) {
+    return normalized;
+  }
   await upsertSiteSettingsWithEpochBump(db as unknown as D1Database, [
     {
       key: CUSTOM_FIELDS_SETTING_KEY,

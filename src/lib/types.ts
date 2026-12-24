@@ -4,6 +4,13 @@ export const CUSTOM_FIELDS_PLUGIN_ID = "custom-fields" as const;
 export const CUSTOM_FIELDS_SETTING_KEY = "custom_fields.config" as const;
 export const CUSTOM_FIELDS_EXTRAS_KEY = "customFields" as const;
 
+export const CUSTOM_FIELDS_TABLE_PROVENANCE = {
+  table: "entry_custom_fields",
+  entityIdColumns: ["entry_id"],
+  entityTagPrefix: "entry",
+  listTag: "entries:list",
+} as const;
+
 export const CUSTOM_FIELD_TYPES = [
   "text",
   "textarea",

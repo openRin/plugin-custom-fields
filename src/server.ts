@@ -1,6 +1,8 @@
+import { isStoredJsonUnchanged } from "@openrin/core";
 import { defineServerPlugin } from "@openrin/plugin-kernel/server";
 import {
   CUSTOM_FIELDS_PLUGIN_ID,
+  CUSTOM_FIELDS_TABLE_PROVENANCE,
   isEntryCustomFieldsEmpty,
   normalizeEntryCustomFields,
 } from "./lib/types.ts";
@@ -8,6 +10,7 @@ import {
   CUSTOM_FIELDS_MIGRATIONS,
   CUSTOM_FIELDS_OWNED_TABLES,
   ensureCustomFieldsTables,
+  hasCustomFieldsTable,
 } from "./migrations.ts";
 import {
   attachAdminHydratePlan,
@@ -44,12 +47,7 @@ export const customFieldsServerPlugin = defineServerPlugin({
     ctx.inject(["cache"], (cacheCtx) => {
       const cache = cacheCtx.require("cache");
       if (cache.registerTableProvenance) {
-        cacheCtx.onDispose(
-          cache.registerTableProvenance({
-            table: "entry_custom_fields",
-            entityTagPrefix: "entries",
-          }),
-        );
+        cacheCtx.onDispose(cache.registerTableProvenance(CUSTOM_FIELDS_TABLE_PROVENANCE));
       }
     });
 
@@ -62,33 +60,36 @@ export const customFieldsServerPlugin = defineServerPlugin({
       if (!meta || !Object.hasOwn(meta, CUSTOM_FIELDS_PLUGIN_ID)) return;
 
       const targetDb = payload.db ?? dbService.raw;
-      await ensureCustomFieldsTables(targetDb);
       const incoming = meta[CUSTOM_FIELDS_PLUGIN_ID];
 
+      const pushDeleteIfPresent = async () => {
+        if (payload.isNew || payload.entryId <= 0) return;
+        if (!(await hasCustomFieldsTable(targetDb))) return;
+        const existing = await targetDb
+          .prepare("SELECT values_json FROM entry_custom_fields WHERE entry_id = ? LIMIT 1")
+          .bind(payload.entryId)
+          .first<{ values_json?: string }>();
+        if (!existing) return;
+        payload.statements.push(
+          targetDb
+            .prepare("DELETE FROM entry_custom_fields WHERE entry_id = ?")
+            .bind(payload.entryId),
+        );
+      };
+
       if (incoming === null) {
-        if (!payload.isNew && payload.entryId > 0) {
-          payload.statements.push(
-            targetDb
-              .prepare("DELETE FROM entry_custom_fields WHERE entry_id = ?")
-              .bind(payload.entryId),
-          );
-        }
+        await pushDeleteIfPresent();
         return;
       }
 
       const config = await readCustomFieldsConfig(targetDb);
       const normalized = normalizeEntryCustomFields(incoming, config);
       if (isEntryCustomFieldsEmpty(normalized)) {
-        if (!payload.isNew && payload.entryId > 0) {
-          payload.statements.push(
-            targetDb
-              .prepare("DELETE FROM entry_custom_fields WHERE entry_id = ?")
-              .bind(payload.entryId),
-          );
-        }
+        await pushDeleteIfPresent();
         return;
       }
 
+      await ensureCustomFieldsTables(targetDb);
       const json = JSON.stringify(normalized);
       if (payload.isNew && payload.entrySlug) {
         payload.statements.push(
@@ -99,6 +100,11 @@ export const customFieldsServerPlugin = defineServerPlugin({
             .bind(json, payload.nowIso, payload.entrySlug),
         );
       } else if (payload.entryId > 0) {
+        const existing = await targetDb
+          .prepare("SELECT values_json FROM entry_custom_fields WHERE entry_id = ? LIMIT 1")
+          .bind(payload.entryId)
+          .first<{ values_json?: string }>();
+        if (existing && isStoredJsonUnchanged(existing.values_json, normalized)) return;
         payload.statements.push(
           targetDb
             .prepare(
@@ -109,7 +115,8 @@ export const customFieldsServerPlugin = defineServerPlugin({
       }
     });
 
-    ctx.on("entry:hydrate-batch-plan", (payload) => {
+    ctx.on("entry:hydrate-batch-plan", async (payload) => {
+      if (!(await hasCustomFieldsTable(payload.db ?? dbService.raw))) return;
       attachAdminHydratePlan(payload);
     });
 

@@ -1,9 +1,15 @@
 /** @jsxImportSource @openrin/jsx */
 import { defineSsrPlugin, type SsrRegistryService } from "@openrin/plugin-kernel/ssr";
 import {
+  getActiveReadTraceDeps,
+  registerTableProvenance,
+  traceJsonSettingRead,
+} from "@openrin/server/input-provenance";
+import {
   buildCardCustomFieldItems,
   CUSTOM_FIELDS_EXTRAS_KEY,
   CUSTOM_FIELDS_SETTING_KEY,
+  CUSTOM_FIELDS_TABLE_PROVENANCE,
   type CustomFieldPlacement,
   parseCustomFieldsConfigJson,
   parseEntryCustomFieldsJson,
@@ -74,6 +80,7 @@ export const customFieldsSsrPlugin = defineSsrPlugin({
   inject: ["ssr"],
   apply(ctx) {
     const ssr = ctx.require("ssr") as SsrRegistryService;
+    ctx.onDispose(registerTableProvenance(CUSTOM_FIELDS_TABLE_PROVENANCE));
 
     ctx.onDispose(
       ssr.extendPageBatch("entry", ({ db, params }) => {
@@ -100,7 +107,11 @@ export const customFieldsSsrPlugin = defineSsrPlugin({
           parse(results, state) {
             const cfgRow = results[0]?.results?.[0] as { value_json?: string } | undefined;
             const cfRow = results[1]?.results?.[0] as { values_json?: string } | undefined;
-            const config = parseCustomFieldsConfigJson(cfgRow?.value_json);
+            const config = traceJsonSettingRead(
+              CUSTOM_FIELDS_SETTING_KEY,
+              parseCustomFieldsConfigJson(cfgRow?.value_json),
+              getActiveReadTraceDeps(db as unknown as D1Database),
+            );
             if (config.displayPosition === "none" || !cfRow?.values_json) return;
             const values = parseEntryCustomFieldsJson(cfRow.values_json, config);
             const items = buildCardCustomFieldItems(values, config, locale);

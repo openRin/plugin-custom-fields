@@ -21,6 +21,8 @@ export const CUSTOM_FIELDS_MIGRATIONS: readonly PluginMigration[] = [
 
 const ensuredDbs = new WeakSet<object>();
 const inFlightEnsures = new WeakMap<object, Promise<void>>();
+const presentDbs = new WeakSet<object>();
+const inFlightTableChecks = new WeakMap<object, Promise<boolean>>();
 
 async function runEnsure(db: RinD1Database): Promise<void> {
   if (typeof db.batch === "function") {
@@ -31,6 +33,7 @@ async function runEnsure(db: RinD1Database): Promise<void> {
     }
   }
   ensuredDbs.add(db);
+  presentDbs.add(db);
 }
 
 export async function ensureCustomFieldsTables(db: RinD1Database): Promise<void> {
@@ -41,6 +44,34 @@ export async function ensureCustomFieldsTables(db: RinD1Database): Promise<void>
     inFlightEnsures.delete(db);
   });
   inFlightEnsures.set(db, task);
+  return task;
+}
+
+async function checkCustomFieldsTable(db: RinD1Database): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_custom_fields' LIMIT 1",
+    )
+    .first();
+  if (row) {
+    presentDbs.add(db);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether `entry_custom_fields` exists using a read-only `sqlite_master`
+ * query with positive `WeakSet` caching and single-flight coalescing.
+ */
+export async function hasCustomFieldsTable(db: RinD1Database): Promise<boolean> {
+  if (presentDbs.has(db) || ensuredDbs.has(db)) return true;
+  const existing = inFlightTableChecks.get(db);
+  if (existing) return existing;
+  const task = checkCustomFieldsTable(db).finally(() => {
+    inFlightTableChecks.delete(db);
+  });
+  inFlightTableChecks.set(db, task);
   return task;
 }
 

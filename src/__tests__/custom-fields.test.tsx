@@ -12,6 +12,7 @@ import {
   CUSTOM_FIELDS_PLUGIN_ID,
   CUSTOM_FIELDS_SETTING_KEY,
   type CustomFieldsConfig,
+  DEFAULT_CUSTOM_FIELDS_CONFIG,
   filterPublicCustomFields,
   isValidFieldKey,
   normalizeCustomFieldsConfig,
@@ -833,5 +834,64 @@ describe("plugin-custom-fields", () => {
     expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}`)).toBe(false);
     expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}.displayPosition`)).toBe(true);
     expect(deps.has(`setting:${CUSTOM_FIELDS_SETTING_KEY}.fields`)).toBe(false);
+  });
+
+  test("GET /schema and GET /config return default config when site_settings is missing and propagate other errors", async () => {
+    const mountWithDb = (db: unknown) => {
+      const host = new Router();
+      host.onError((err, c) => handleAppError(err, c as never));
+      host.use("*", async (c, next) => {
+        c.set("user", { id: 1, role: "admin" } as never);
+        c.set("rawDb", db as never);
+        await next();
+      });
+      host.route("/", createCustomFieldsRoutes() as never);
+      return host;
+    };
+
+    // Real SQLite DB without site_settings table
+    const sqlite = new Database(":memory:");
+    const emptyDb = createD1FromSqlite(sqlite);
+    const emptyHost = mountWithDb(emptyDb);
+    for (const path of ["/schema", "/config"]) {
+      const res = await emptyHost.fetch(new Request(`http://localhost${path}`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(DEFAULT_CUSTOM_FIELDS_CONFIG);
+    }
+
+    // Cause-wrapped missing site_settings error (including main.site_settings)
+    const wrappedDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("D1 wrapper error", {
+              cause: new Error("D1_ERROR: no such table: main.site_settings"),
+            });
+          },
+        }),
+      }),
+    };
+    const wrappedHost = mountWithDb(wrappedDb);
+    for (const path of ["/schema", "/config"]) {
+      const res = await wrappedHost.fetch(new Request(`http://localhost${path}`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(DEFAULT_CUSTOM_FIELDS_CONFIG);
+    }
+
+    // Non-missing-site_settings errors still propagate as 500
+    const brokenDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("D1_ERROR: no such column: value_json");
+          },
+        }),
+      }),
+    };
+    const brokenHost = mountWithDb(brokenDb);
+    for (const path of ["/schema", "/config"]) {
+      const res = await brokenHost.fetch(new Request(`http://localhost${path}`));
+      expect(res.status).toBe(500);
+    }
   });
 });

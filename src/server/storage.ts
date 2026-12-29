@@ -11,7 +11,7 @@ import {
 const MISSING_SITE_SETTINGS_RE = /no such table:\s*(?:main\.)?site_settings\b/i;
 const MAX_ERROR_CAUSE_DEPTH = 5;
 
-function isMissingSiteSettingsTableError(err: unknown): boolean {
+export function isMissingSiteSettingsTableError(err: unknown): boolean {
   let current: unknown = err;
   const seen = new Set<object>();
   for (let depth = 0; current != null && depth <= MAX_ERROR_CAUSE_DEPTH; depth += 1) {

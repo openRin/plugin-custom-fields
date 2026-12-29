@@ -894,4 +894,399 @@ describe("plugin-custom-fields", () => {
       expect(res.status).toBe(500);
     }
   });
+
+  test("entry:hydrate-batch-plan avoids per-request sqlite_master RTTs across fresh D1 session wrappers", async () => {
+    const { sqlite, d1 } = setupDb();
+    let sqliteMasterCount = 0;
+    let ddlCount = 0;
+    let rttCount = 0;
+
+    const wrapSession = () => ({
+      prepare(sql: string) {
+        const stmt = d1.prepare(sql);
+        const wrapStmt = (s: typeof stmt): typeof stmt => ({
+          bind: (...args: unknown[]) => wrapStmt(s.bind(...args)),
+          first: async () => {
+            rttCount += 1;
+            if (sql.includes("sqlite_master")) sqliteMasterCount += 1;
+            if (/CREATE|ALTER|DROP/i.test(sql)) ddlCount += 1;
+            return s.first();
+          },
+          all: async () => {
+            rttCount += 1;
+            if (sql.includes("sqlite_master")) sqliteMasterCount += 1;
+            if (/CREATE|ALTER|DROP/i.test(sql)) ddlCount += 1;
+            return s.all();
+          },
+          run: async () => {
+            rttCount += 1;
+            if (sql.includes("sqlite_master")) sqliteMasterCount += 1;
+            if (/CREATE|ALTER|DROP/i.test(sql)) ddlCount += 1;
+            return s.run();
+          },
+        });
+        return wrapStmt(stmt);
+      },
+      batch: async (stmts: Array<{ all: () => Promise<{ results: unknown[] }> }>) => {
+        rttCount += 1;
+        return d1.batch(stmts);
+      },
+    });
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: wrapSession() } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsServerPlugin);
+
+    // Unmigrated DB: returns 0 statements and 0 DDL
+    const unmigratedStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:hydrate-batch-plan" as never,
+      { db: wrapSession(), entryIds: [1], statements: unmigratedStmts, applyResults: [] } as never,
+    );
+    expect(unmigratedStmts.length).toBe(0);
+    expect(sqliteMasterCount).toBe(1);
+    expect(ddlCount).toBe(0);
+
+    // Create table directly; concurrent wrapped sessions coalesce to 1 sqlite_master RTT
+    sqlite.exec(
+      "CREATE TABLE entry_custom_fields (entry_id INTEGER PRIMARY KEY NOT NULL, values_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    );
+    sqliteMasterCount = 0;
+    rttCount = 0;
+
+    const plans = [[], [], []] as unknown[][];
+    await Promise.all(
+      plans.map((statements) =>
+        kernel.events.serial(
+          "entry:hydrate-batch-plan" as never,
+          { db: wrapSession(), entryIds: [1, 2], statements, applyResults: [] } as never,
+        ),
+      ),
+    );
+    expect(plans.map((p) => p.length)).toEqual([1, 1, 1]);
+    expect(sqliteMasterCount).toBe(1);
+    expect(rttCount).toBe(1);
+    expect(ddlCount).toBe(0);
+
+    // Subsequent requests with brand-new session wrappers execute 0 sqlite_master RTTs
+    sqliteMasterCount = 0;
+    rttCount = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const statements: unknown[] = [];
+      await kernel.events.serial(
+        "entry:hydrate-batch-plan" as never,
+        { db: wrapSession(), entryIds: [1, 2], statements, applyResults: [] } as never,
+      );
+      expect(statements.length).toBe(1);
+    }
+    expect(sqliteMasterCount).toBe(0);
+    expect(rttCount).toBe(0);
+    expect(ddlCount).toBe(0);
+  });
+
+  test("entry:write-batch batches pre-reads and skips unnecessary queries and DDL", async () => {
+    const { sqlite, d1 } = setupDb();
+    sqlite
+      .prepare("INSERT INTO site_settings (key, value_json, is_public) VALUES (?, ?, 0)")
+      .run(CUSTOM_FIELDS_SETTING_KEY, JSON.stringify(SAMPLE_CONFIG));
+    sqlite.prepare("INSERT INTO entries (id, slug) VALUES (1, 'post-1'), (2, 'post-2')").run();
+
+    const ops: string[] = [];
+    const wrapSession = () => {
+      let inBatch = false;
+      return {
+        prepare(sql: string) {
+          const stmt = d1.prepare(sql);
+          const wrapStmt = (s: typeof stmt): typeof stmt => ({
+            bind: (...args: unknown[]) => wrapStmt(s.bind(...args)),
+            first: async () => {
+              if (!inBatch) ops.push(`FIRST:${sql}`);
+              return s.first();
+            },
+            all: async () => {
+              if (!inBatch) ops.push(`ALL:${sql}`);
+              return s.all();
+            },
+            run: async () => {
+              if (!inBatch) ops.push(`RUN:${sql}`);
+              return s.run();
+            },
+          });
+          return wrapStmt(stmt);
+        },
+        batch: async (stmts: Array<{ all: () => Promise<{ results: unknown[] }> }>) => {
+          ops.push(`BATCH:${stmts.length}`);
+          inBatch = true;
+          try {
+            return await d1.batch(stmts);
+          } finally {
+            inBatch = false;
+          }
+        },
+      };
+    };
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: wrapSession() } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(CUSTOM_FIELDS_PLUGIN_ID, customFieldsServerPlugin);
+
+    // 1. Payload without custom-fields key: 0 RTTs
+    ops.length = 0;
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { other: { a: 1 } },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: [],
+      } as never,
+    );
+    expect(ops).toEqual([]);
+
+    // 2. Empty payload on new entry: 0 RTTs (skips site_settings read)
+    ops.length = 0;
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 0,
+        entrySlug: "post-new",
+        isNew: true,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: null }, adHoc: [] } },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: [],
+      } as never,
+    );
+    expect(ops).toEqual([]);
+
+    // 3. New entry without slug and entryId 0: 0 RTTs
+    ops.length = 0;
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 0,
+        isNew: true,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 5 }, adHoc: [] } },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: [],
+      } as never,
+    );
+    expect(ops).toEqual([]);
+
+    // 4. Null clear on unmigrated DB: 1 SELECT RTT, 0 sqlite_master, 0 DDL, 0 statements
+    ops.length = 0;
+    const unmigratedClear: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: null },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: unmigratedClear,
+      } as never,
+    );
+    expect(unmigratedClear.length).toBe(0);
+    expect(ops.length).toBe(1);
+    expect(ops[0]).toContain("entry_custom_fields");
+    expect(ops.some((o) => o.includes("sqlite_master") || o.includes("CREATE TABLE"))).toBe(false);
+
+    // 5. Update on unmigrated DB with only invalid URL (normalizes empty): 0 DDL, 0 statements
+    const invalidOnlyStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: {
+          [CUSTOM_FIELDS_PLUGIN_ID]: { values: { sourceUrl: "javascript:alert(1)" }, adHoc: [] },
+        },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: invalidOnlyStmts,
+      } as never,
+    );
+    expect(invalidOnlyStmts.length).toBe(0);
+    expect(
+      sqlite
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_custom_fields'",
+        )
+        .get(),
+    ).toBeNull();
+
+    // 6. Update on unmigrated DB with valid value creates table and emits INSERT
+    const firstWriteStmts: Array<{ run: () => Promise<unknown> }> = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 5 }, adHoc: [] } },
+        nowIso: "2026-12-29T00:00:00.000Z",
+        statements: firstWriteStmts,
+      } as never,
+    );
+    expect(firstWriteStmts.length).toBe(1);
+    for (const s of firstWriteStmts) await s.run();
+
+    // 7. Subsequent update with fresh session wrapper uses 1 BATCH RTT (no DDL, no sqlite_master)
+    ops.length = 0;
+    const noopStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 5 }, adHoc: [] } },
+        nowIso: "2026-12-29T01:00:00.000Z",
+        statements: noopStmts,
+      } as never,
+    );
+    expect(noopStmts.length).toBe(0);
+    expect(ops).toEqual(["BATCH:2"]);
+
+    ops.length = 0;
+    const updateStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 4 }, adHoc: [] } },
+        nowIso: "2026-12-29T02:00:00.000Z",
+        statements: updateStmts,
+      } as never,
+    );
+    expect(updateStmts.length).toBe(1);
+    expect(ops).toEqual(["BATCH:2"]);
+
+    // 8. Empty payload on existing entry uses 1 SELECT RTT (skips site_settings & sqlite_master)
+    ops.length = 0;
+    const emptyClearStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: {}, adHoc: [] } },
+        nowIso: "2026-12-29T03:00:00.000Z",
+        statements: emptyClearStmts,
+      } as never,
+    );
+    expect(emptyClearStmts.length).toBe(1);
+    expect(ops.length).toBe(1);
+    expect(ops[0]).toContain("entry_custom_fields");
+
+    // 9. Warm create by slug skips CREATE TABLE IF NOT EXISTS (only 1 site_settings RTT)
+    ops.length = 0;
+    const createStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: wrapSession(),
+        entryId: 0,
+        entrySlug: "post-2",
+        isNew: true,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 3 }, adHoc: [] } },
+        nowIso: "2026-12-29T04:00:00.000Z",
+        statements: createStmts,
+      } as never,
+    );
+    expect(createStmts.length).toBe(1);
+    expect(ops.length).toBe(1);
+    expect(ops[0]).toContain("site_settings");
+
+    // 10. Warm hydrate-batch-plan skips sqlite_master (0 RTTs)
+    ops.length = 0;
+    const hydrateStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:hydrate-batch-plan" as never,
+      { db: wrapSession(), entryIds: [1, 2], statements: hydrateStmts, applyResults: [] } as never,
+    );
+    expect(hydrateStmts.length).toBe(1);
+    expect(ops).toEqual([]);
+
+    // 11. Unexpected DB errors propagate from entry:write-batch
+    const failingDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("D1_ERROR: no such column: value_json");
+          },
+        }),
+      }),
+      batch: async () => {
+        throw new Error("D1_ERROR: no such column: value_json");
+      },
+    };
+    await expect(
+      kernel.events.serial(
+        "entry:write-batch" as never,
+        {
+          db: failingDb,
+          entryId: 1,
+          isNew: false,
+          body: {},
+          pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 2 }, adHoc: [] } },
+          nowIso: "2026-12-29T05:00:00.000Z",
+          statements: [],
+        } as never,
+      ),
+    ).rejects.toThrow("no such column: value_json");
+
+    // 12. Missing site_settings falls back cleanly to default config while still reading entry_custom_fields
+    const noSiteSettingsSqlite = new Database(":memory:");
+    noSiteSettingsSqlite.exec(
+      "CREATE TABLE entry_custom_fields (entry_id INTEGER PRIMARY KEY NOT NULL, values_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    );
+    noSiteSettingsSqlite
+      .prepare(
+        "INSERT INTO entry_custom_fields (entry_id, values_json, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(1, JSON.stringify({ values: { rating: 5 }, adHoc: [] }), "2026-12-29T00:00:00.000Z");
+    const noSiteSettingsDb = createD1FromSqlite(noSiteSettingsSqlite);
+    const fallbackNoopStmts: unknown[] = [];
+    await kernel.events.serial(
+      "entry:write-batch" as never,
+      {
+        db: noSiteSettingsDb,
+        entryId: 1,
+        isNew: false,
+        body: {},
+        pluginMeta: { [CUSTOM_FIELDS_PLUGIN_ID]: { values: { rating: 5 }, adHoc: [] } },
+        nowIso: "2026-12-29T06:00:00.000Z",
+        statements: fallbackNoopStmts,
+      } as never,
+    );
+    expect(fallbackNoopStmts.length).toBe(0);
+  });
 });
